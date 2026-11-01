@@ -5093,6 +5093,8 @@ fn upscale_groupnorm_apply_preserves_modulation_and_padding() {
         (1, 513, 512, 32, 65504.0, 0.0, 0.0),
         (3, 17, 256, 64, 0.0, 0.00001, 1e-12),
         (2, 17, 1024, 16, 0.0, 0.0, -0.001),
+        // First whole-volume chunk of the 768x1344 -> 1152x2016 failure.
+        (1, 42 * 48 * 84, 512, 32, 0.0, 2.0, 1.0),
     ] {
         let count = frames * plane * channels;
         let input = values(count, spread)

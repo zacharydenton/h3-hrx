@@ -74,16 +74,20 @@ kernel.def target(@h3_upscale_gn_silu_gfx11) export("h3_upscale_gn_silu") @h3_up
   %mod_global = buffer.assume.memory_space<global> %modulation : buffer
   %mod_view = buffer.view %mod_global[%c0_offset] : buffer -> view<2x[%channels]xf32>
   %out_global = buffer.assume.memory_space<global> %out : buffer
-  %x_view = buffer.view %x_global[%c0_offset] : buffer -> view<[%rows]x[%channels]xf16>
+  %x_view = buffer.view %x_global[%c0_offset] : buffer -> view<[%count]xf16>
   %st_view = buffer.view %st_global[%c0_offset] : buffer -> view<[%frames_b]x[%groups]x[%c2]xf32>
   %ga_view = buffer.view %ga_global[%c0_offset] : buffer -> view<[%channels]xf32>
   %be_view = buffer.view %be_global[%c0_offset] : buffer -> view<[%channels]xf32>
-  %out_view = buffer.view %out_global[%c0_offset] : buffer -> view<[%rows]x[%channels]xf16>
-  %active = index.cmp ult, %i, %count : index
+  %out_view = buffer.view %out_global[%c0_offset] : buffer -> view<[%count]xf16>
+  // Count is a multiple of packet. Keep the full-vector bound on the flat
+  // address so it survives lowering without recombining row/channel proofs.
+  %last_start = index.sub %count, %packet : index
+  %active = index.cmp ule, %i, %last_start : index
   scf.if %active {
-    %row0 = index.div %i, %channels : index
+    %iv = index.assume %i [le(%i, %last_start)] : index
+    %row0 = index.div %iv, %channels : index
     %row = index.assume %row0 [lt(%row0, %rows)] : index
-    %c_rem = index.rem %i, %channels : index
+    %c_rem = index.rem %iv, %channels : index
     // Channels are a multiple of 32, and packet starts are aligned to their width.
     %last = index.sub %channels, %packet : index
     %c = index.assume %c_rem [le(%c_rem, %last)] : index
@@ -100,7 +104,7 @@ kernel.def target(@h3_upscale_gn_silu_gfx11) export("h3_upscale_gn_silu") @h3_up
     %mean_vec = vector.splat %mean : vector<[%packet]xf32>
     %rinv_vec = vector.splat %rinv : vector<[%packet]xf32>
     %one_vec = vector.constant 1.0 : vector<[%packet]xf32>
-    %v16 = vector.load %x_view[%row, %c] : view<[%rows]x[%channels]xf16> -> vector<[%packet]xf16>
+    %v16 = vector.load %x_view[%iv] : view<[%count]xf16> -> vector<[%packet]xf16>
     %v = vector.extf %v16 : vector<[%packet]xf16> to vector<[%packet]xf32>
     %ga = vector.load %ga_view[%c] : view<[%channels]xf32> -> vector<[%packet]xf32>
     %be = vector.load %be_view[%c] : view<[%channels]xf32> -> vector<[%packet]xf32>
@@ -126,7 +130,7 @@ kernel.def target(@h3_upscale_gn_silu_gfx11) export("h3_upscale_gn_silu") @h3_up
     %sig = vector.divf %one_vec, %den : vector<[%packet]xf32>
     %r = vector.mulf %y, %sig : vector<[%packet]xf32>
     %r16 = vector.fptrunc %r : vector<[%packet]xf32> to vector<[%packet]xf16>
-    vector.store %r16, %out_view[%row, %c] : vector<[%packet]xf16>, view<[%rows]x[%channels]xf16>
+    vector.store %r16, %out_view[%iv] : vector<[%packet]xf16>, view<[%count]xf16>
   }
   kernel.return
 }

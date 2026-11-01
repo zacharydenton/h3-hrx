@@ -4,6 +4,49 @@
     not(feature = "gpu-tests"),
     ignore = "requires the provisioned Loom compiler; no GPU required"
 )]
+fn upscale_vector_kernels_compile_for_large_volumes() -> hrx::Result<()> {
+    let compiler = hrx::loom::Compiler::resolve(None)?;
+    // Whole-volume normalization uses frames=1 and folds time into plane.
+    // Include the 42-frame chunk that failed for 768x1344 -> 1152x2016,
+    // the larger interior chunk, and the final chunk of the 362-frame clip.
+    for frames in [42usize, 52, 26] {
+        for spatial in [48 * 84, 72 * 126] {
+            let plane = frames * spatial;
+            let mut spec = hrx::loom::Specialization::new("h3_upscale_gn_silu");
+            for (key, value) in [
+                ("channels", 512),
+                ("groups", 32),
+                ("plane", plane),
+                ("rows_bound", plane.div_ceil(64) * 64),
+            ] {
+                spec.set_config(format!("h3.upscale_gn_silu.{key}"), value.to_string());
+            }
+            spec.set_config("h3.upscale_gn_silu.eps", "0.00001");
+            compiler
+                .module(include_str!("../kernels/upscale_gn_silu.loom"))
+                .compile(&spec)?;
+            let mut spec = hrx::loom::Specialization::new("h3_upscale_temporal");
+            for (key, value) in [
+                ("channels", 512),
+                ("frames", frames),
+                ("plane", spatial),
+                ("taps", 5),
+            ] {
+                spec.set_config(format!("h3.upscale_temporal.{key}"), value.to_string());
+            }
+            compiler
+                .module(include_str!("../kernels/upscale_temporal.loom"))
+                .compile(&spec)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires the provisioned Loom compiler; no GPU required"
+)]
 fn attention_exports_compile_for_long_clips() -> hrx::Result<()> {
     let compiler = hrx::loom::Compiler::resolve(None)?;
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels");

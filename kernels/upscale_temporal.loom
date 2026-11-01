@@ -34,18 +34,20 @@ kernel.def target(@target) export("h3_upscale_temporal") @h3_upscale_temporal(%c
   %out_global = buffer.assume.memory_space<global> %out : buffer
   %total_rows = index.mul %frames, %plane : index
   %total = index.mul %total_rows, %channels : index
-  %active = index.cmp ult, %i, %total : index
+  %last_start = index.sub %total, %four : index
+  %active = index.cmp ule, %i, %last_start : index
   scf.if %active {
+    %iv = index.assume %i [le(%i, %last_start)] : index
     %rows = index.mul %frames, %plane : index
-    %xv = buffer.view %x_global[%offset] : buffer -> view<[%rows]x[%channels]xf16>
-    %ov = buffer.view %out_global[%offset] : buffer -> view<[%rows]x[%channels]xf16>
+    %xv = buffer.view %x_global[%offset] : buffer -> view<[%total]xf16>
+    %ov = buffer.view %out_global[%offset] : buffer -> view<[%total]xf16>
     %wv = buffer.view %weight_global[%offset] : buffer -> view<[%channels]x[%taps]xf16>
     %bv = buffer.view %bias_global[%offset] : buffer -> view<[%channels]xf32>
     // Channel counts are multiples of 64, so no packet crosses a row boundary.
-    %c0 = index.rem %i, %channels : index
+    %c0 = index.rem %iv, %channels : index
     %last = index.sub %channels, %four : index
     %c = index.assume %c0 [le(%c0, %last), multiple_of(%c0, 4)] : index
-    %row0 = index.div %i, %channels : index
+    %row0 = index.div %iv, %channels : index
     %row = index.assume %row0 [lt(%row0, %rows)] : index
     %t = index.div %row, %plane : index
     %p = index.rem %row, %plane : index
@@ -62,7 +64,11 @@ kernel.def target(@target) export("h3_upscale_temporal") @h3_upscale_temporal(%c
         %rb = index.mul %ti, %plane : index
         %r0 = index.add %rb, %p : index
         %r = index.assume %r0 [lt(%r0, %rows)] : index
-        %v16 = vector.load %xv[%r, %c] : view<[%rows]x[%channels]xf16> -> vector<4xf16>
+        // r < rows and c <= channels - 4 bound the entire flat packet.
+        %row_base = index.mul %r, %channels : index
+        %xi0 = index.add %row_base, %c : index
+        %xi = index.assume %xi0 [le(%xi0, %last_start)] : index
+        %v16 = vector.load %xv[%xi] : view<[%total]xf16> -> vector<4xf16>
         %c1 = index.add %c, %one : index
         %c2 = index.add %c, %two : index
         %c3 = index.add %c2, %one : index
@@ -79,7 +85,7 @@ kernel.def target(@target) export("h3_upscale_temporal") @h3_upscale_temporal(%c
       scf.yield %next : vector<4xf32>
     }
     %half = vector.fptrunc %value : vector<4xf32> to vector<4xf16>
-    vector.store %half, %ov[%row, %c] : vector<4xf16>, view<[%rows]x[%channels]xf16>
+    vector.store %half, %ov[%iv] : vector<4xf16>, view<[%total]xf16>
   }
   kernel.return
 }
