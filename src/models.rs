@@ -10,6 +10,10 @@ pub const REPO_NAME: &str = "MiniMax-H3";
 
 pub const DIT_FL2VA: &str = "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors";
 pub const DIT_REF2VA: &str = "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors";
+pub const IMAGE_REPO: &str = "MiniMax-H3-Image";
+pub const IMAGE_DIT: &str = "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors";
+pub const IMAGE_VAE: &str = "vae/minimax_h3_image_vae_fp16.safetensors";
+
 pub const TE: &str = "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors";
 pub const VIDEO_VAE: &str = "vae/minimax_h3_video_vae_fp16.safetensors";
 pub const AUDIO_VAE: &str = "vae/minimax_h3_audio_vae_fp32.safetensors";

@@ -11,6 +11,7 @@ use crate::error::{invalid, Result};
 use crate::layout::{shape_for, Shape};
 use crate::te::TextEncoder;
 use crate::vvae::{Clip, VideoVae};
+mod image;
 mod residency;
 
 /// How long a session keeps completed models on the device.
@@ -38,6 +39,9 @@ pub struct SessionOptions {
 /// Where the checkpoints live, and how kernels are built.
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// H3 Image checkpoints; resolved separately from video models.
+    pub image_dit: Option<std::path::PathBuf>,
+    pub image_vae: Option<std::path::PathBuf>,
     /// Explicit checkpoint paths override automatic resolution through the Hugging Face cache.
     /// `None` selects Ref2VA for denoising with references and FL2VA otherwise
     /// (including keyframes and standalone text refinement). Reused sessions
@@ -71,6 +75,8 @@ impl Default for Config {
     /// a shared per-user compiler cache, and int8 attention.
     fn default() -> Self {
         Self {
+            image_dit: None,
+            image_vae: None,
             dit: None,
             base_weights: false,
             te: None,
@@ -124,6 +130,8 @@ pub struct Session {
 }
 
 struct State {
+    image_dit: Option<Dit>,
+    image_vae: Option<VideoVae>,
     stream: hrx::Stream,
     compiler: Compiler,
     config: Config,
@@ -271,6 +279,17 @@ impl Session {
     ) -> Result<Vec<(&'static str, crate::weights::WeightStatistics)>> {
         let state = self.native.state()?;
         Ok([
+            (
+                "image_dit",
+                state.image_dit.as_ref().and_then(Dit::weight_io_statistics),
+            ),
+            (
+                "image_vae",
+                state
+                    .image_vae
+                    .as_ref()
+                    .and_then(VideoVae::weight_io_statistics),
+            ),
             (
                 "dit",
                 state
@@ -692,6 +711,8 @@ impl State {
                 .then(|| config.compiler.sanitizer_runtime.clone()),
         )?;
         Ok(Self {
+            image_dit: None,
+            image_vae: None,
             stream,
             compiler,
             config,
@@ -720,8 +741,10 @@ impl State {
             }
             if dit {
                 units.dit.checkin(&mut self.dit);
+                units.image_dit.checkin(&mut self.image_dit);
             }
             if vaes {
+                units.image_vae.checkin(&mut self.image_vae);
                 units.video.checkin(&mut self.vvae);
                 units.audio.checkin(&mut self.avae);
             }
@@ -732,9 +755,11 @@ impl State {
             self.te = None;
         }
         if dit {
+            self.image_dit = None;
             self.dit = None;
         }
         if vaes {
+            self.image_vae = None;
             self.vvae = None;
             self.avae = None;
         }
@@ -782,6 +807,11 @@ impl State {
                 unsafe { crate::adapter::Adapter::open_loras(&self.config.loras) }?
             };
             let mut dit = unsafe { Dit::open(&mut self.stream, &path) }?;
+            if dit.is_image() {
+                return invalid(
+                    "video generation requires a video DiT; use generate_image for H3 Image",
+                );
+            }
             dit.set_weight_io(self.config.weight_io, &self.compiler)?;
             dit.set_attention_pattern(self.config.attention_pattern.clone());
             if let Some(adapter) = adapter {
@@ -1277,6 +1307,8 @@ mod tests {
                 let mut session = unsafe {
                     Session::new_in(
                         Config {
+                            image_dit: None,
+                            image_vae: None,
                             dit: explicit.clone(),
                             base_weights,
                             ..Default::default()
@@ -1352,6 +1384,8 @@ mod tests {
             Some(snapshot) => {
                 let snapshot = std::path::PathBuf::from(snapshot);
                 Config {
+                    image_dit: None,
+                    image_vae: None,
                     dit: Some(snapshot.join(crate::models::DIT_FL2VA)),
                     te: Some(snapshot.join(crate::models::TE)),
                     video_vae: Some(snapshot.join(crate::models::VIDEO_VAE)),
@@ -1633,6 +1667,8 @@ mod tests {
 
     fn config(attention: crate::dit::Attention) -> Config {
         Config {
+            image_dit: None,
+            image_vae: None,
             weight_io: Default::default(),
             loras: Vec::new(),
             dit: None,

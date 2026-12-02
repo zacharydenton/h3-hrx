@@ -165,3 +165,8 @@ temporal chunk blending, scalar convolution/normalization
 oracles, ER-SDE with explicit noise, and two-pass generation with RefMods,
 fixed audio, target-grid keyframes and cancellation recovery. They run through
 `cargo test`; CPU-only builds skip hardware tests.
+
+## H3 Image
+
+See the [image fixtures](../tests/fixtures/image/README.md) for CPU reference data
+and independent checkpoint-based encoder, decoder and PDD head checks.

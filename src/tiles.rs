@@ -63,7 +63,7 @@ pub fn blend_latent(
     if e == 0 {
         return r;
     }
-    for c in 0..LATENT_CH {
+    for c in 0..b.len() / (t_len * bh * bw) {
         for t in 0..t_len {
             for y in 0..bh {
                 for x in 0..bw {

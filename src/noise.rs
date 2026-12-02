@@ -59,6 +59,48 @@ pub fn augment_ref(lat: &[f32], rows: &mut [f32], t_len: usize, h: usize, w: usi
     }
 }
 
+/// Torch CPU's contiguous FP32 posterior noise: MT19937 uniforms followed by
+/// sixteen-value Box–Muller blocks. Image latent sizes are multiples of sixteen.
+pub(crate) fn torch_image_noise(n: usize) -> Vec<f32> {
+    assert!(n.is_multiple_of(16));
+    let mut state = [0u32; 624];
+    state[0] = 42;
+    for i in 1..624 {
+        state[i] = 1812433253u32
+            .wrapping_mul(state[i - 1] ^ (state[i - 1] >> 30))
+            .wrapping_add(i as u32);
+    }
+    let mut index = 624;
+    let mut out = vec![0.0; n];
+    for v in &mut out {
+        if index == 624 {
+            for i in 0..624 {
+                let bits = (state[i] & 0x80000000) | (state[(i + 1) % 624] & 0x7fffffff);
+                state[i] = state[(i + 397) % 624]
+                    ^ (bits >> 1)
+                    ^ if bits & 1 != 0 { 0x9908b0df } else { 0 };
+            }
+            index = 0;
+        }
+        let mut y = state[index];
+        index += 1;
+        y ^= y >> 11;
+        y ^= (y << 7) & 0x9d2c5680;
+        y ^= (y << 15) & 0xefc60000;
+        y ^= y >> 18;
+        *v = (y & 0x00ffffff) as f32 * (1.0 / 16777216.0);
+    }
+    for chunk in out.as_chunks_mut::<16>().0 {
+        for i in 0..8 {
+            let radius = (-2.0 * (1.0 - chunk[i]).ln()).sqrt();
+            let theta = 2.0 * std::f32::consts::PI * chunk[i + 8];
+            chunk[i] = radius * theta.cos();
+            chunk[i + 8] = radius * theta.sin();
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -10,6 +10,7 @@
 //! muxes the output.
 //!
 //! The CLI owns a Rust `Session`; application adapters call that same API.
+mod image;
 mod media;
 mod prompting;
 mod refmod_sources;
@@ -81,7 +82,7 @@ impl Preset {
 #[command(
     name = "h3",
     version,
-    about = "MiniMax H3 video and audio generation on AMD Strix Halo, powered by Loom and HRX",
+    about = "MiniMax H3 image, video and audio generation on AMD Strix Halo, powered by Loom and HRX",
     disable_help_subcommand = true
 )]
 struct Cli {
@@ -344,6 +345,8 @@ struct WorldArgs {
 
 #[derive(clap::Subcommand)]
 enum Command {
+    /// Generate a still image with MiniMax H3 Image
+    Image(Box<image::Args>),
     /// Generate prompt text only; shares generation inputs and shape options
     Prompt(Box<GenerationArgs>),
     /// H3-World action-controlled generation from a first frame
@@ -626,6 +629,7 @@ fn lora_options(cli: &Cli) -> Result<Vec<h3_hrx::adapter::Lora>> {
 fn run(mut cli: Cli) -> Result<()> {
     let mut world_schedule = None;
     match cli.command.take() {
+        Some(Command::Image(args)) => return image::run(*args),
         Some(Command::WorldSession(args)) => return world_session::run(*args),
         Some(Command::World(args)) => {
             let WorldArgs {
@@ -1031,6 +1035,8 @@ fn run(mut cli: Cli) -> Result<()> {
         .unwrap_or_default();
     let loom_library = std::env::var_os("HRX_LOOM_LIBRARY").map(std::path::PathBuf::from);
     let config = Config {
+        image_dit: None,
+        image_vae: None,
         latent_upscaler: cli.upscale_model.clone(),
         base_weights: cli.base_weights,
         dit: if cli.preset.turbo().is_some() {

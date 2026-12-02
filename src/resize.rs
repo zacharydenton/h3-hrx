@@ -211,6 +211,85 @@ pub fn world_first_frame(rgb: &[u8], sw: i32, sh: i32, dw: i32, dh: i32) -> Vec<
     out
 }
 
+/// PIL's RGB8 Lanczos resampler, including its 22-bit fixed-point pass rounding.
+/// H3 Image's conditioning resizer truncates float input to RGB8 before resizing.
+pub(crate) fn image_lanczos(
+    pixels: &[f32],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+) -> Vec<f32> {
+    if (sw, sh) == (dw, dh) {
+        return pixels.to_vec();
+    }
+    let coefficients = |input: usize, output: usize| {
+        let scale = input as f64 / output as f64;
+        let filter_scale = scale.max(1.0);
+        (0..output)
+            .map(|p| {
+                let center = (p as f64 + 0.5) * scale;
+                let lo = ((center - 3.0 * filter_scale + 0.5) as isize).max(0) as usize;
+                let hi = ((center + 3.0 * filter_scale + 0.5) as usize).min(input);
+                let sinc = |x: f64| {
+                    if x == 0.0 {
+                        1.0
+                    } else {
+                        (x * std::f64::consts::PI).sin() / (x * std::f64::consts::PI)
+                    }
+                };
+                let mut weights: Vec<f64> = (lo..hi)
+                    .map(|i| {
+                        let x = (i as f64 + 0.5 - center) / filter_scale;
+                        if x.abs() < 3.0 {
+                            sinc(x) * sinc(x / 3.0)
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect();
+                let sum: f64 = weights.iter().sum();
+                for w in &mut weights {
+                    *w /= sum;
+                }
+                (
+                    lo,
+                    weights
+                        .into_iter()
+                        .map(|w| (w * 4194304.0).round() as i32)
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let source: Vec<u8> = pixels.iter().map(|x| (x * 255.0) as u8).collect();
+    let cx = coefficients(sw, dw);
+    let cy = coefficients(sh, dh);
+    let mut horizontal = vec![0u8; sh * dw * 3];
+    for y in 0..sh {
+        for (x, (lo, weights)) in cx.iter().enumerate() {
+            for ch in 0..3 {
+                let sum = weights.iter().enumerate().fold(1i64 << 21, |sum, (i, w)| {
+                    sum + *w as i64 * source[(y * sw + lo + i) * 3 + ch] as i64
+                });
+                horizontal[(y * dw + x) * 3 + ch] = (sum >> 22).clamp(0, 255) as u8;
+            }
+        }
+    }
+    let mut out = vec![0.0; dh * dw * 3];
+    for (y, (lo, weights)) in cy.iter().enumerate() {
+        for x in 0..dw {
+            for ch in 0..3 {
+                let sum = weights.iter().enumerate().fold(1i64 << 21, |sum, (i, w)| {
+                    sum + *w as i64 * horizontal[((lo + i) * dw + x) * 3 + ch] as i64
+                });
+                out[(y * dw + x) * 3 + ch] = (sum >> 22).clamp(0, 255) as f32 / 255.0;
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

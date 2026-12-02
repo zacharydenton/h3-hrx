@@ -6,6 +6,8 @@
 //! sequence a session will see and reused. That is also why `text_in` lands here rather than in the
 //! text encoder: the encoder produces 5120-wide rows, and it is the DiT that projects them to 5376 and
 //! refines them in place at the front of its own sequence.
+mod image;
+
 use crate::compile::{Cfg, Compiler};
 use crate::dispatch::{axpy, checked, Classes, Matmul16, NormMod, Profile};
 use crate::error::{invalid, Result};
@@ -89,6 +91,7 @@ struct Refiner {
 
 /// Resident DiT state and recordings, used only on the stream passed to `open`.
 pub struct Dit {
+    image_model: Option<crate::image::ImageModel>,
     adapter: Option<crate::adapter::Adapter>,
     world_codes: Option<Vec<i32>>,
     stream_id: usize,
@@ -135,11 +138,24 @@ impl Dit {
         stream: &mut hrx::Stream,
         path: impl AsRef<std::path::Path>,
     ) -> Result<Self> {
+        let mut image_model = None;
+        let weights = unsafe {
+            Weights::open(path, |ck, out| {
+                if !ck.has("audio_patch_proj.weight") {
+                    image_model = Some(
+                        crate::image::ImageModel::from_checkpoint(ck)
+                            .map_err(|e| crate::weights::Error::Layout(e.to_string()))?,
+                    );
+                }
+                crate::plan::dit::plan(ck, out)
+            })
+        }?;
         Ok(Self {
+            image_model,
             adapter: None,
             world_codes: None,
             stream_id: stream.id(),
-            weights: unsafe { Weights::open(path, crate::plan::dit::plan) }?,
+            weights,
             constants: Constants::new(stream)?,
             seq: None,
             refiner: None,
@@ -440,7 +456,7 @@ struct Blocks {
     qk_bits: usize,
     final_norm: NormMod,
     final_norm_scale: std::sync::Arc<hrx::Buffer>,
-    audio_in: Projection,
+    audio_in: Option<Projection>,
     video_in: Projection,
     final_out: Projection,
     /// the text rows, kept so they can be restored each step
@@ -804,9 +820,31 @@ impl Dit {
             // the final head has only the video and audio timestep classes
             final_norm: NormMod::build(c, stream, HID, 1e-5, 2)?,
             final_norm_scale: self.weights.at(stream, "h3.final.norm", HID * 4)?,
-            audio_in: Projection::build(c, stream, &self.weights, "h3.audio_in", AUDIO_CH, HID)?,
+            audio_in: if self.image_model.is_some() {
+                None
+            } else {
+                Some(Projection::build(
+                    c,
+                    stream,
+                    &self.weights,
+                    "h3.audio_in",
+                    AUDIO_CH,
+                    HID,
+                )?)
+            },
             video_in: Projection::build(c, stream, &self.weights, "h3.video_in", VIDEO_PATCH, HID)?,
-            final_out: Projection::build(c, stream, &self.weights, "h3.final.out", HID, FINAL_N)?,
+            final_out: if self.image_model.is_some() {
+                Projection::build(
+                    c,
+                    stream,
+                    &self.weights,
+                    "h3.image_head.0.1",
+                    HID,
+                    VIDEO_PATCH,
+                )?
+            } else {
+                Projection::build(c, stream, &self.weights, "h3.final.out", HID, FINAL_N)?
+            },
             text_copy: stream.allocate(prefix_rows * HID * 4)?,
             prefix_rows,
         });
@@ -843,7 +881,10 @@ impl Dit {
         let seq = self.seq.as_ref().expect("a sequence has been sized");
         let blocks = self.blocks.as_ref().expect("projections prepared");
         let projection = if audio {
-            &blocks.audio_in
+            blocks
+                .audio_in
+                .as_ref()
+                .ok_or_else(|| crate::Error::Invalid("image DiT has no audio stream".into()))?
         } else {
             &blocks.video_in
         };
@@ -874,6 +915,9 @@ impl Dit {
         kfs: &[Keyframe<'_>],
         progress: Option<&mut dyn FnMut(usize, usize, f64) -> Control>,
     ) -> Result<Latents> {
+        if self.image_model.is_some() {
+            return invalid("use Session::generate_image with an H3 Image checkpoint");
+        }
         crate::cache::CachePolicy::Off
             .validate(p.cache_threshold)
             .map_err(|e| crate::Error::Invalid(e.into()))?;
@@ -910,57 +954,15 @@ impl Dit {
         world: Option<&crate::WorldRequest>,
     ) -> Result<crate::layout::Layout> {
         self.check_stream(stream)?;
-        let sh = crate::layout::shape_for(p.height, p.width, p.frames)
-            .ok_or_else(|| crate::error::Error::Invalid("no such shape".into()))?;
-        if !(2..=1000).contains(&p.steps) {
-            return invalid("steps must be 2..1000");
-        }
-        self.ensure_conditioning(stream, c)?;
-
         let action_spans = world.map(|w| w.spans(ids.len()));
         let n = action_spans
             .as_ref()
             .and_then(|s| s.last())
             .map_or(ids.len(), |r| r.end);
-        if n > sh.text_rows_max as usize {
-            return invalid("world presentation exceeds text budget");
-        }
-        let lay_refs: Vec<crate::layout::Ref> = refs
-            .iter()
-            .map(|r| {
-                let g = r.grid();
-                crate::layout::Ref {
-                    kind: r.kind(),
-                    latent_t: g.frames as i32,
-                    lat_h: g.height as i32,
-                    lat_w: g.width as i32,
-                    audio_t: r.audio_latents().map_or(0, |(_, n)| n as i32),
-                    has_audio: r.audio_latents().is_some(),
-                }
-            })
-            .collect();
-        let lay_kfs: Vec<crate::layout::Keyframe> = kfs
-            .iter()
-            .map(|k| crate::layout::Keyframe {
-                frame_index: k.frame_index,
-                audio_t: k.audio.map_or(0, |(_, n)| n as i32),
-                has_audio: k.audio.is_some(),
-            })
-            .collect();
-        let mut lay = crate::layout::Layout::new(
-            n,
-            sh.latent_t as usize,
-            sh.lat_h as usize,
-            sh.lat_w as usize,
-            sh.audio_t as usize,
-            &lay_refs,
-            &lay_kfs,
-        )
-        .map_err(crate::error::Error::Invalid)?;
-
-        let (l, rr) = (n, lay.ref_rows);
-        let lr = l + rr;
+        let mut lay = denoise_layout(self.image_model.is_some(), n, p, refs, kfs)?;
+        let lr = n + lay.ref_rows;
         let (na, nv, s) = (lay.audio_rows, lay.video_rows, lay.seq_len);
+        self.ensure_conditioning(stream, c)?;
         self.ensure_seq(stream, s)?;
 
         // the images this prompt presents, through the tower, in the order of the placeholder runs
@@ -1858,6 +1860,72 @@ impl Dit {
     }
 }
 
+/// Build and validate the host layout before allocating model conditioning or sequence storage.
+fn denoise_layout(
+    image: bool,
+    n: usize,
+    p: &DenoiseParams,
+    refs: &[Reference<'_>],
+    kfs: &[Keyframe<'_>],
+) -> Result<crate::layout::Layout> {
+    let sh = if image {
+        crate::Shape {
+            frames: 1,
+            latent_t: 1,
+            lat_h: p.height / 16,
+            lat_w: p.width / 16,
+            audio_t: 0,
+            text_rows_max: 65536,
+        }
+    } else {
+        crate::layout::shape_for(p.height, p.width, p.frames)
+            .ok_or_else(|| crate::error::Error::Invalid("no such shape".into()))?
+    };
+    if !(if image { 1 } else { 2 }..=1000).contains(&p.steps) {
+        return invalid("steps must be 2..1000");
+    }
+    if n > sh.text_rows_max as usize {
+        return invalid("world presentation exceeds text budget");
+    }
+    let lay_refs: Vec<crate::layout::Ref> = refs
+        .iter()
+        .map(|r| {
+            let g = r.grid();
+            crate::layout::Ref {
+                kind: r.kind(),
+                latent_t: g.frames as i32,
+                lat_h: g.height as i32,
+                lat_w: g.width as i32,
+                audio_t: r.audio_latents().map_or(0, |(_, n)| n as i32),
+                has_audio: r.audio_latents().is_some(),
+            }
+        })
+        .collect();
+    let lay_kfs: Vec<crate::layout::Keyframe> = kfs
+        .iter()
+        .map(|k| crate::layout::Keyframe {
+            frame_index: k.frame_index,
+            audio_t: k.audio.map_or(0, |(_, n)| n as i32),
+            has_audio: k.audio.is_some(),
+        })
+        .collect();
+    let lay = crate::layout::Layout::new(
+        n,
+        sh.latent_t as usize,
+        sh.lat_h as usize,
+        sh.lat_w as usize,
+        sh.audio_t as usize,
+        &lay_refs,
+        &lay_kfs,
+    )
+    .map_err(crate::error::Error::Invalid)?;
+
+    if image && lay.seq_len > 65536 {
+        return invalid("image packed sequence exceeds the limit of 65536 rows");
+    }
+    Ok(lay)
+}
+
 /// One layer's slice of the modulation table: rows [0, 2C) are (scale, shift) per class for the
 /// attention, [2C, 3C) its gate, [3C, 5C) and [5C, 6C) the same for the MLP.
 fn layer_cond(mods: &hrx::Buffer, i: usize) -> crate::stack::LayerCond<'_> {
@@ -1873,6 +1941,34 @@ fn layer_cond(mods: &hrx::Buffer, i: usize) -> crate::stack::LayerCond<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_sequence_limit_preserves_large_video_layouts() {
+        let video = DenoiseParams {
+            width: 1920,
+            height: 1088,
+            frames: 124,
+            ..Default::default()
+        };
+        let layout = denoise_layout(false, 32, &video, &[], &[]).unwrap();
+        assert_eq!(layout.video_rows, 75480);
+        assert!(layout.audio_rows > 0);
+        assert_eq!(layout.seq_len, 32 + layout.audio_rows + layout.video_rows);
+
+        let image = DenoiseParams {
+            width: 8192,
+            height: 8192,
+            frames: 1,
+            steps: 6,
+            ..Default::default()
+        };
+        let layout = denoise_layout(true, 0, &image, &[], &[]).unwrap();
+        assert_eq!(layout.seq_len, 65536);
+        assert_eq!(layout.audio_rows, 0);
+        // The image cap covers the packed sequence, including the prompt.
+        let error = denoise_layout(true, 1, &image, &[], &[]).unwrap_err();
+        assert!(error.to_string().contains("image packed sequence"));
+    }
 
     #[test]
     #[cfg_attr(
@@ -1892,6 +1988,7 @@ mod tests {
         // Safety: this test owns the file and leaves it unchanged while mapped.
         let weights = unsafe { Weights::open(file.path(), |_, _| Ok(())) }.unwrap();
         let mut dit = Dit {
+            image_model: None,
             adapter: None,
             world_codes: None,
             stream_id: stream.id(),

@@ -200,6 +200,23 @@ pub fn vae(ft: usize, h: usize, w: usize, cos: &mut [f32], sin: &mut [f32]) {
     }
 }
 
+/// Image decoder: two axes, eight frequency pairs each, over half of a 64-wide head.
+pub(crate) fn image_vae(h: usize, w: usize, cos: &mut [f32], sin: &mut [f32]) {
+    for y in 0..h {
+        for x in 0..w {
+            for (axis, (i, size)) in [(y, h), (x, w)].into_iter().enumerate() {
+                let pos = 2.0 * ((i as f64 + 0.5) / size as f64) - 1.0;
+                for j in 0..8 {
+                    let angle = 2.0 * std::f64::consts::PI * pos * 100.0f64.powf(-(j as f64) / 8.0);
+                    let k = (y * w + x) * 16 + axis * 8 + j;
+                    cos[k] = angle.cos() as f32;
+                    sin[k] = angle.sin() as f32;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

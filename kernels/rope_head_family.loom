@@ -170,6 +170,39 @@ kernel.def target(@h3_rope64_qknorm_f16_gfx11) export("h3_rope64_qknorm_f16") @h
   kernel.return
 }
 
+amdgpu.target<gfx11-generic> @h3_rope64_image_qknorm_f16_gfx11 {subgroup_size = 32}
+
+config.decl @h3.rope64_image_qknorm_f16.row_stride : %value: index where [range(%value, 128, 65536), multiple_of(%value, 128)]
+
+config.decl @h3.rope64_image_qknorm_f16.heads : %value: index where [range(%value, 1, 256)]
+
+config.decl @h3.rope64_image_qknorm_f16.kv_heads : %value: index where [range(%value, 1, 256)]
+
+config.decl @h3.rope64_image_qknorm_f16.k_offset : %value: index where [range(%value, 128, 65536), multiple_of(%value, 128)]
+
+config.decl @h3.rope64_image_qknorm_f16.eps : f32
+
+kernel.def target(@h3_rope64_image_qknorm_f16_gfx11) export("h3_rope64_image_qknorm_f16") @h3_rope64_image_qknorm_f16(%tokens: index) {
+  %c1 = index.constant 1 : index
+  %c256 = index.constant 256 : index
+  kernel.launch.config workgroups(%tokens, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%tokens: index, %qkv: buffer, %q_weight: buffer, %k_weight: buffer, %cos: buffer, %sin: buffer, %q_out: buffer, %k_out: buffer, %v_out: buffer) {
+  %cfg_row_stride = config.get @h3.rope64_image_qknorm_f16.row_stride : index
+  %cfg_heads = config.get @h3.rope64_image_qknorm_f16.heads : index
+  %cfg_kv_heads = config.get @h3.rope64_image_qknorm_f16.kv_heads : index
+  %cfg_k_offset = config.get @h3.rope64_image_qknorm_f16.k_offset : index
+  %cfg_eps = config.get @h3.rope64_image_qknorm_f16.eps : f32
+  %cch = index.constant 2 : index
+  %cp = index.constant 8 : index
+  %c2p = index.constant 16 : index
+  %cpair_last = index.constant 14 : index
+  %cd = index.constant 64 : index
+  %invd = scalar.constant 0.015625 : f32
+  %rotary_half = index.constant 16 : index
+  template.apply<@h3.shared_rope128_qknorm_f16>(%tokens, %qkv, %q_weight, %k_weight, %cos, %sin, %q_out, %k_out, %v_out, %cfg_row_stride, %cfg_heads, %cfg_kv_heads, %cfg_k_offset, %cfg_eps, %cch, %cp, %c2p, %cpair_last, %cd, %invd, %rotary_half) : (index, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, index, index, index, index, f32, index, index, index, index, index, f32, index)
+  kernel.return
+}
+
 amdgpu.target<gfx11-generic> @h3_rope128_qknorm_f16_gfx11 {subgroup_size = 32}
 
 config.decl @h3.rope128_qknorm_f16.row_stride : %value: index where [range(%value, 128, 65536), multiple_of(%value, 128)]

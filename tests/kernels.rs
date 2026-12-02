@@ -221,6 +221,7 @@ fn groupnorm_apply_preserves_groups_channels_and_output_guards() {
         (3, 17, 256, 64),
         (2, 17, 1024, 16),
         (1, 4096, 128, 32),
+        (1, 6144, 128, 32),
     ] {
         let count = frames * plane * channels;
         let n = (plane * (channels / groups)) as f32;
@@ -1129,6 +1130,7 @@ fn rotary_qk_norm_matches_cpu_for_all_head_layouts_and_copies_v() {
         ("rope_qknorm_f16", 128, 96, 56, 56),
         ("rope_qknorm_f16", 128, 96, 12, 3),
         ("rope64_qknorm_f16", 64, 48, 4, 2),
+        ("rope64_image_qknorm_f16", 64, 32, 4, 2),
         ("rope128_qknorm_f16", 128, 128, 4, 2),
     ] {
         let tokens = 3usize;

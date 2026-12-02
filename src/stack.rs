@@ -552,7 +552,9 @@ impl Stack {
         let rope = if fused_qkv || fused_operands {
             None
         } else {
-            let stem = if d.head_dim == 64 {
+            let stem = if d.head_dim == 64 && d.rope_dim == 32 {
+                "rope64_image_qknorm_f16"
+            } else if d.head_dim == 64 {
                 "rope64_qknorm_f16"
             } else if d.rope_dim == 128 {
                 "rope128_qknorm_f16"

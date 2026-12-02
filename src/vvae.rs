@@ -154,15 +154,52 @@ impl Grid {
     }
 }
 
+/// Decoder geometry differs between the video and still-image checkpoints.
+#[derive(Clone, Copy)]
+pub(crate) struct Decoder {
+    pub hidden: usize,
+    pub heads: usize,
+    pub ffn: usize,
+    pub blocks: usize,
+    pub rope_half: usize,
+    pub patch_t: usize,
+    pub output: usize,
+}
+impl Decoder {
+    pub fn new(image: bool) -> Self {
+        if image {
+            Self {
+                hidden: 1024,
+                heads: 16,
+                ffn: 4096,
+                blocks: 24,
+                rope_half: 16,
+                patch_t: 1,
+                output: 768,
+            }
+        } else {
+            Self {
+                hidden: VAE_HID,
+                heads: VAE_HEADS,
+                ffn: VAE_FFN,
+                blocks: VAE_BLOCKS,
+                rope_half: VAE_ROPE_HALF,
+                patch_t: VAE_PT,
+                output: VAE_OUT,
+            }
+        }
+    }
+}
+
 /// The stack's dimensions. Fixed by the checkpoint, spelled out once.
-fn dims() -> StackDims {
+fn dims(d: Decoder) -> StackDims {
     StackDims {
-        hidden: VAE_HID,
-        heads: VAE_HEADS,
-        kv_heads: VAE_HEADS,
+        hidden: d.hidden,
+        heads: d.heads,
+        kv_heads: d.heads,
         head_dim: VAE_D,
-        ffn: VAE_FFN,
-        rope_dim: 48,
+        ffn: d.ffn,
+        rope_dim: d.rope_half * 2,
         classes: 1,
         wbits: 16,
         eps: 1e-5,
@@ -215,6 +252,8 @@ struct EncoderScratch {
 
 /// Resident video VAE state, used only on the stream passed to `open`.
 pub struct VideoVae {
+    image: bool,
+    decoder: Decoder,
     stream_id: usize,
     weights: Weights,
     constants: Constants,
@@ -253,10 +292,30 @@ impl VideoVae {
         stream: &mut hrx::Stream,
         path: impl AsRef<std::path::Path>,
     ) -> Result<Self> {
-        let weights = unsafe { Weights::open(path, crate::plan::vvae::plan) }?;
+        unsafe { Self::open_kind(stream, path, false) }
+    }
+
+    /// # Safety
+    /// The checkpoint must remain immutable for this model's lifetime.
+    pub unsafe fn open_image(
+        stream: &mut hrx::Stream,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Self> {
+        unsafe { Self::open_kind(stream, path, true) }
+    }
+
+    unsafe fn open_kind(
+        stream: &mut hrx::Stream,
+        path: impl AsRef<std::path::Path>,
+        image: bool,
+    ) -> Result<Self> {
+        let weights =
+            unsafe { Weights::open(path, |ck, out| crate::plan::vvae::plan_kind(ck, out, image)) }?;
         // the attention's per-head norms are ones for this stack, and its AdaLN tables are zero: it
         // modulates with a learned per-block scale alone
         Ok(Self {
+            image,
+            decoder: Decoder::new(image),
             stream_id: stream.id(),
             pq_w: weights.host_f32("vae.post_quant_conv.w", LATENT_CH * LATENT_CH)?,
             pq_b: weights.host_f32("vae.post_quant_conv.b", LATENT_CH)?,
@@ -282,6 +341,10 @@ impl VideoVae {
     /// for a different one.
     fn ensure(&mut self, stream: &mut hrx::Stream, c: &Compiler, grid: Grid) -> Result<()> {
         self.check_stream(stream)?;
+        let d = self.decoder;
+        if self.image && grid.ft != 1 {
+            return crate::error::invalid("image VAE requires one latent frame");
+        }
         // Encoding finishes with a blocking read. Release its scratch before decoding,
         // including when the decoder already has a matching cached grid.
         self.encoder = None;
@@ -294,9 +357,9 @@ impl VideoVae {
         let stack = Stack::new(
             c,
             stream,
-            dims(),
+            dims(d),
             nt,
-            VAE_BLOCKS,
+            d.blocks,
             &self.weights,
             |i| format!("blocks.{i}."),
             false,
@@ -305,28 +368,29 @@ impl VideoVae {
         )?;
         let t = stack.capacity();
 
-        let x = stream.allocate_zeroed(t * VAE_HID * 4)?;
+        let x = stream.allocate_zeroed(t * d.hidden * 4)?;
         let in16 = stream.allocate_zeroed(t * VAE_KIN * 2)?;
         let cls = crate::dispatch::Classes::zeroed(stream, t)?;
 
         // the rotary table over this grid; the register and cls rows keep the identity rotation
-        let (mut cos_h, mut sin_h) = (
-            vec![1.0f32; t * VAE_ROPE_HALF],
-            vec![0.0f32; t * VAE_ROPE_HALF],
-        );
-        rotary_tables(grid.ft, grid.h, grid.w, &mut cos_h, &mut sin_h);
-        let cos = stream.allocate(t * VAE_ROPE_HALF * 4)?;
-        let sin = stream.allocate(t * VAE_ROPE_HALF * 4)?;
+        let (mut cos_h, mut sin_h) = (vec![1.0f32; t * d.rope_half], vec![0.0f32; t * d.rope_half]);
+        if self.image {
+            crate::rope::image_vae(grid.h, grid.w, &mut cos_h, &mut sin_h);
+        } else {
+            rotary_tables(grid.ft, grid.h, grid.w, &mut cos_h, &mut sin_h);
+        }
+        let cos = stream.allocate(t * d.rope_half * 4)?;
+        let sin = stream.allocate(t * d.rope_half * 4)?;
         stream.upload(cos.binding(), as_bytes(&cos_h))?;
         stream.upload(sin.binding(), as_bytes(&sin_h))?;
 
         // the output norm's (scale, shift) table: no scale, the checkpoint's bias as the shift
-        let norm_table = stream.allocate(2 * VAE_HID * 4)?;
-        stream.fill(norm_table.slice(0, VAE_HID * 4), 0)?;
-        let bias = self.weights.at(stream, "vae.norm_out.b", VAE_HID * 4)?;
+        let norm_table = stream.allocate(2 * d.hidden * 4)?;
+        stream.fill(norm_table.slice(0, d.hidden * 4), 0)?;
+        let bias = self.weights.at(stream, "vae.norm_out.b", d.hidden * 4)?;
         stream.copy(
-            norm_table.slice(VAE_HID * 4, VAE_HID * 4),
-            bias.slice(0, VAE_HID * 4),
+            norm_table.slice(d.hidden * 4, d.hidden * 4),
+            bias.slice(0, d.hidden * 4),
         )?;
 
         self.built = Some(Built {
@@ -338,14 +402,14 @@ impl VideoVae {
                 true,
                 true,
                 VAE_KIN,
-                VAE_HID,
+                d.hidden,
                 n,
                 1,
                 0,
                 Tile::Plain,
                 0,
             )?,
-            norm_out: Prepare::build(c, stream, "lnorm", "f16", VAE_HID, 1e-5, 1, 0)?,
+            norm_out: Prepare::build(c, stream, "lnorm", "f16", d.hidden, 1e-5, 1, 0)?,
             proj_out: Gemm::build(
                 c,
                 stream,
@@ -353,17 +417,17 @@ impl VideoVae {
                 "f16",
                 true,
                 true,
-                VAE_HID,
-                VAE_OUT,
+                d.hidden,
+                d.output,
                 nt,
                 1,
                 0,
                 Tile::Plain,
                 0,
             )?,
-            a_q: stream.allocate(t * VAE_HID * 2)?,
+            a_q: stream.allocate(t * d.hidden * 2)?,
             a_s: stream.allocate(t * 4)?,
-            out16: stream.allocate(t * VAE_OUT * 2)?,
+            out16: stream.allocate(t * d.output * 2)?,
             stack,
             grid,
             x,
@@ -373,7 +437,7 @@ impl VideoVae {
             cls,
             norm_table,
             stage_in: vec![half::f16::ZERO; grid.voxels() * VAE_KIN],
-            stage_out: vec![half::f16::ZERO; grid.voxels() * VAE_OUT],
+            stage_out: vec![half::f16::ZERO; grid.voxels() * d.output],
             graph: None,
         });
         Ok(())
@@ -393,6 +457,7 @@ impl VideoVae {
         frames: &mut Vec<f32>,
     ) -> Result<()> {
         self.ensure(stream, c, grid)?;
+        let d = self.decoder;
         let (n, nt) = (grid.voxels(), grid.tokens());
 
         // post_quant_conv is a 24x24 matrix per voxel, small enough to stay on the host; the result
@@ -409,10 +474,10 @@ impl VideoVae {
         grid.prepare_decoder_input(z, pq_w, pq_b, &mut b.stage_in);
 
         stream.upload(b.in16.binding(), as_bytes_f16(&b.stage_in))?;
-        stream.fill(b.x.slice(0, nt * VAE_HID * 4), 0)?;
+        stream.fill(b.x.slice(0, nt * d.hidden * 4), 0)?;
 
-        let w_in = weights.at(stream, "vae.proj_in.w", VAE_HID * VAE_KIN * 2)?;
-        let b_in = weights.at(stream, "vae.proj_in.b", VAE_HID * 4)?;
+        let w_in = weights.at(stream, "vae.proj_in.w", d.hidden * VAE_KIN * 2)?;
+        let b_in = weights.at(stream, "vae.proj_in.b", d.hidden * 4)?;
         b.proj_in.run(
             stream,
             Some(prof),
@@ -426,10 +491,10 @@ impl VideoVae {
             Some(b_in.binding()),
         )?;
         // the four register tokens follow the voxels, then a zero cls row
-        let reg = weights.at(stream, "vae.register_tokens", VAE_REG * VAE_HID * 4)?;
+        let reg = weights.at(stream, "vae.register_tokens", VAE_REG * d.hidden * 4)?;
         stream.copy(
-            b.x.slice(n * VAE_HID * 4, VAE_REG * VAE_HID * 4),
-            reg.slice(0, VAE_REG * VAE_HID * 4),
+            b.x.slice(n * d.hidden * 4, VAE_REG * d.hidden * 4),
+            reg.slice(0, VAE_REG * d.hidden * 4),
         )?;
 
         // every block modulates with its own learned scale and no shift
@@ -466,7 +531,7 @@ impl VideoVae {
         b.stack
             .forward_cached(stream, prof, &mut b.graph, x, cls, cos, sin, &cond, 0, None)?;
 
-        let w_norm = weights.at(stream, "vae.norm_out.w", VAE_HID * 4)?;
+        let w_norm = weights.at(stream, "vae.norm_out.w", d.hidden * 4)?;
         b.norm_out.run(
             stream,
             Some(prof),
@@ -477,8 +542,8 @@ impl VideoVae {
             b.a_q.binding(),
             Some(b.a_s.binding()),
         )?;
-        let w_out = weights.at(stream, "vae.proj_out.w", VAE_OUT * VAE_HID * 2)?;
-        let b_out = weights.at(stream, "vae.proj_out.b", VAE_OUT * 4)?;
+        let w_out = weights.at(stream, "vae.proj_out.w", d.output * d.hidden * 2)?;
+        let b_out = weights.at(stream, "vae.proj_out.b", d.output * 4)?;
         b.proj_out.run(
             stream,
             Some(prof),
@@ -496,11 +561,29 @@ impl VideoVae {
         // then through a second allocation
         let out16 = &mut b.stage_out;
         stream.read_blocking(
-            b.out16.slice(0, n * VAE_OUT * 2),
-            bytes_mut(&mut out16[..n * VAE_OUT]),
+            b.out16.slice(0, n * d.output * 2),
+            bytes_mut(&mut out16[..n * d.output]),
         )?;
 
-        grid.unpatchify(out16, frames);
+        if self.image {
+            frames.resize(3 * grid.h * grid.w * 256, 0.0);
+            let plane = grid.h * grid.w * 256;
+            for y in 0..grid.h {
+                for x in 0..grid.w {
+                    for ch in 0..3 {
+                        for py in 0..16 {
+                            for px in 0..16 {
+                                frames[ch * plane + (y * 16 + py) * grid.w * 16 + x * 16 + px] =
+                                    out16[(y * grid.w + x) * 768 + ch * 256 + py * 16 + px]
+                                        .to_f32();
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            grid.unpatchify(out16, frames);
+        }
         Ok(())
     }
 
@@ -515,7 +598,7 @@ impl VideoVae {
         frames: &mut Vec<f32>,
     ) -> Result<()> {
         let (ft, h, w) = (grid.ft, grid.h, grid.w);
-        let (frames_n, height, width) = grid.frames();
+        let (frames_n, height, width) = (grid.ft * self.decoder.patch_t, grid.h * 16, grid.w * 16);
         if height <= 256 && width <= 256 {
             return self.decode_clip(stream, c, prof, z, grid, frames);
         }
@@ -582,6 +665,26 @@ impl VideoVae {
             shape.lat_h as usize,
             shape.lat_w as usize,
         );
+        if self.image {
+            if t_len != 1 || shape.frames != 1 {
+                return crate::error::invalid("image VAE requires a single frame");
+            }
+            let mut z = latents.to_vec();
+            for ch in 0..LATENT_CH {
+                for v in &mut z[ch * h * w..(ch + 1) * h * w] {
+                    *v = *v * self.latents_std[ch] + self.latents_mean[ch];
+                }
+            }
+            let mut pixels = Vec::new();
+            self.decode_spatial(stream, c, prof, &z, Grid { ft: 1, h, w }, &mut pixels)?;
+            let plane = h * w * 256;
+            for i in 0..plane {
+                for ch in 0..3 {
+                    write(i * 3 + ch, pixels[ch * plane + i], ch);
+                }
+            }
+            return Ok(());
+        }
         let plan = tiles::chunk_plan(t_len);
         let tp = plan.padded_tokens;
 
@@ -1130,18 +1233,22 @@ impl VideoVae {
             y.binding(),
         )?;
 
-        // the head emits 64 channels: the first 24 are the posterior's mean, the rest its log variance,
-        // which sampling would use and this does not
+        // The padded head holds 24 means and 24 log variances. Video uses the mean;
+        // image references blend both moments before drawing the posterior sample.
         let mut mom = vec![half::f16::ZERO; m * 64];
         stream.read_blocking(y.slice(0, mom.len() * 2), bytes_mut(&mut mom))?;
-        let mut latent = vec![0.0f32; LATENT_CH * m];
+        let channels = if self.image { 48 } else { LATENT_CH };
+        let mut latent = vec![0.0f32; channels * m];
         for t in 0..t_len {
             for yy in 0..hh {
                 for xx in 0..ww {
-                    for ch in 0..LATENT_CH {
+                    for ch in 0..channels {
                         let v = mom[((t * hh + yy) * ww + xx) * 64 + ch].to_f32();
-                        latent[((ch * t_len + t) * hh + yy) * ww + xx] =
-                            (v - self.enc_mean[ch]) / self.enc_std[ch];
+                        latent[((ch * t_len + t) * hh + yy) * ww + xx] = if self.image {
+                            v
+                        } else {
+                            (v - self.enc_mean[ch]) / self.enc_std[ch]
+                        };
                     }
                 }
             }
@@ -1160,6 +1267,7 @@ impl VideoVae {
         clip: Clip<'_>,
     ) -> Result<(Vec<f32>, usize)> {
         self.check_stream(stream)?;
+        let channels = if self.image { 48 } else { LATENT_CH };
         let (frames, height, width) = (clip.frames, clip.height, clip.width);
         let (ys, yo) = tiles::split_tiles(height);
         let (xs, xo) = tiles::split_tiles(width);
@@ -1192,7 +1300,7 @@ impl VideoVae {
         }
 
         let (lh, lw) = clip.latent();
-        let mut out = vec![0.0f32; LATENT_CH * t_lat * lh * lw];
+        let mut out = vec![0.0f32; channels * t_lat * lh * lw];
         let mut oy = 0usize;
         for i in 0..ny {
             let mut ox = 0usize;
@@ -1228,7 +1336,7 @@ impl VideoVae {
                 }
                 let keep_y = if i < ny - 1 { h - yo[i] / VAE_PS } else { h };
                 let keep_x = if j < nx - 1 { w - xo[j] / VAE_PS } else { w };
-                for ch in 0..LATENT_CH {
+                for ch in 0..channels {
                     for t in 0..t_lat {
                         for y in 0..keep_y {
                             let dst = ((ch * t_lat + t) * lh + oy + y) * lw + ox;
@@ -1240,6 +1348,17 @@ impl VideoVae {
                 ox += keep_x;
             }
             oy += if i < ny - 1 { h - yo[i] / VAE_PS } else { h };
+        }
+        if self.image {
+            let n = 24 * t_lat * lh * lw;
+            let noise = crate::noise::torch_image_noise(n);
+            for i in 0..n {
+                let ch = i / (t_lat * lh * lw);
+                out[i] = (out[i] + (0.5 * out[n + i].clamp(-30.0, 20.0)).exp() * noise[i]
+                    - self.enc_mean[ch])
+                    / self.enc_std[ch];
+            }
+            out.truncate(n);
         }
         Ok((out, t_lat))
     }
@@ -1256,6 +1375,15 @@ impl VideoVae {
         clip: Clip<'_>,
     ) -> Result<(Vec<f32>, usize)> {
         clip.check()?;
+        if self.image
+            && (clip.frames != 1
+                || !clip.width.is_multiple_of(32)
+                || !clip.height.is_multiple_of(32))
+        {
+            return crate::error::invalid(
+                "image VAE encodes single-frame images on a 32-pixel grid",
+            );
+        }
         let (lh, lw) = clip.latent();
         let frames = clip.frames;
         if frames == 1 {

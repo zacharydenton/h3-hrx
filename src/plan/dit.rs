@@ -99,6 +99,14 @@ fn block(ck: &Checkpoint, out: &mut Table, src: &str, dest: &str) -> Result<()> 
 }
 
 pub fn plan(ck: &Checkpoint, out: &mut Table) -> Result<()> {
+    let image = if !ck.has("audio_patch_proj.weight") {
+        Some(
+            crate::image::ImageModel::from_checkpoint(ck)
+                .map_err(|e| crate::weights::Error::Layout(e.to_string()))?,
+        )
+    } else {
+        None
+    };
     for i in 0..BLOCKS {
         let p = format!("blocks.{i}.");
         block(ck, out, &p, &p)?;
@@ -138,11 +146,66 @@ pub fn plan(ck: &Checkpoint, out: &mut Table) -> Result<()> {
         ("h3.video_in", "video_patch_proj", HID, VIDEO_PATCH, false),
         ("h3.audio_in", "audio_patch_proj", HID, AUDIO_CH, false),
     ] {
+        if image.is_some() && src == "audio_patch_proj" {
+            continue;
+        }
         out.insert(
             format!("{dest}.w"),
             projection::rows(ck, &[(src, rows, cols)], bf16)?,
         );
         vector(ck, out, &format!("{dest}.b"), &format!("{src}.bias"), rows)?;
+    }
+    if let Some(image) = image {
+        let steps = image.grid.len() - 1;
+        let weight = projection::rows(
+            ck,
+            &[("final_layer.video_out", VIDEO_PATCH * steps, HID)],
+            false,
+        )?;
+        let bias = widen_f32(
+            ck,
+            &[&float(
+                ck,
+                "final_layer.video_out.bias",
+                &[(VIDEO_PATCH * steps) as i64],
+            )?],
+        )?;
+        let weight = std::sync::Arc::new(weight.assemble(ck)?);
+        let bias = std::sync::Arc::new(bias.assemble(ck)?);
+        // Each effective head is the base plus interval-weighted offset heads.
+        for start in 0..steps {
+            for stop in start + 1..=steps {
+                for (suffix, source, width) in
+                    [("w", &weight, VIDEO_PATCH * HID), ("b", &bias, VIDEO_PATCH)]
+                {
+                    let bank = source.clone();
+                    let grid = image.grid.clone();
+                    out.insert(
+                        format!("h3.image_head.{start}.{stop}.{suffix}"),
+                        Recipe::Built {
+                            bytes: width * 4,
+                            build: Box::new(move |_| {
+                                let mut result = vec![0u8; width * 4];
+                                let read = |i: usize| {
+                                    f32::from_le_bytes(bank[i * 4..i * 4 + 4].try_into().unwrap())
+                                };
+                                for i in 0..width {
+                                    let mut value = read(i);
+                                    for k in start.max(1)..stop {
+                                        value += read(k * width + i)
+                                            * ((grid[k] - grid[k + 1])
+                                                / (grid[start] - grid[stop]));
+                                    }
+                                    result[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+                                }
+                                Ok(result)
+                            }),
+                        },
+                    );
+                }
+            }
+        }
+        return Ok(());
     }
     out.insert(
         "h3.final.out.w".into(),

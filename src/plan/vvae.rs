@@ -20,26 +20,105 @@ const MID: [usize; 6] = [128, 256, 256, 512, 512, 1024];
 /// The encoder's output channels before the quantiser, and the quantiser's own width.
 const ENC_OUT: usize = 48;
 
+#[allow(clippy::excessive_precision)] // Published normalization constants, rounded to the VAE dtype below.
+fn latent_stats(ck: &Checkpoint, name: &str) -> Result<Recipe> {
+    if ck.has(name) {
+        ck.at_checked(name, Dtype::F16, &[LATENT_CH as i64])?;
+        return widen_f32(ck, &[name]);
+    }
+    if ck.at("post_quant_conv.weight")?.shape.len() != 4 {
+        ck.at(name)?; // Video checkpoints must carry their own normalization.
+    }
+    let values: [f32; LATENT_CH] = match name {
+        "latents_mean" => [
+            0.858090341091156,
+            -0.9606591463088989,
+            1.0661640167236328,
+            -0.5090325474739075,
+            -0.2727581858634949,
+            -1.3675414323806763,
+            -0.2553254961967468,
+            -0.26907554268836975,
+            -0.5376840829849243,
+            -0.0464097298681736,
+            0.6657370328903198,
+            0.19690127670764923,
+            -0.5460608005523682,
+            -0.4035342037677765,
+            -0.23683024942874908,
+            0.25928452610969543,
+            -0.30133944749832153,
+            0.211341992020607,
+            -1.1206848621368408,
+            0.3581933379173279,
+            -0.04225143790245056,
+            0.2604829967021942,
+            0.22864092886447906,
+            0.7056031823158264,
+        ],
+        "latents_std" => [
+            1.2223774194717407,
+            1.2767263650894165,
+            1.6831774711608887,
+            1.7549455165863037,
+            1.5636216402053833,
+            2.194143533706665,
+            0.9653137922286987,
+            1.0569885969161987,
+            0.841948926448822,
+            0.7729952931404114,
+            1.8955937623977661,
+            0.946841835975647,
+            0.7996809482574463,
+            0.44988900423049927,
+            0.7197399735450745,
+            0.6936293244361877,
+            2.961095094680786,
+            2.7694199085235596,
+            3.0496184825897217,
+            2.1088054180145264,
+            3.276226282119751,
+            3.1627357006073,
+            2.2816812992095947,
+            2.6127843856811523,
+        ],
+        _ => unreachable!(),
+    };
+    Ok(Recipe::Built {
+        bytes: LATENT_CH * 4,
+        build: Box::new(move |_| {
+            Ok(values
+                .iter()
+                .flat_map(|v| half::f16::from_f32(*v).to_f32().to_le_bytes())
+                .collect())
+        }),
+    })
+}
+
 pub fn plan(ck: &Checkpoint, out: &mut Table) -> Result<()> {
+    plan_kind(ck, out, false)
+}
+pub(crate) fn plan_kind(ck: &Checkpoint, out: &mut Table, image: bool) -> Result<()> {
+    let d = crate::vvae::Decoder::new(image);
     let f16 = |n: &str, shape: &[i64]| -> Result<String> {
         ck.at_checked(n, Dtype::F16, shape)?;
         Ok(n.to_string())
     };
 
-    let inner = VAE_HEADS * VAE_D;
+    let inner = d.heads * VAE_D;
     // operand row pitches, in bytes: these operands are 16-bit
-    let hid_pitch = gemm_pitch(VAE_HID, 16) * 2;
+    let hid_pitch = gemm_pitch(d.hidden, 16) * 2;
     let inner_pitch = gemm_pitch(inner, 16) * 2;
-    let ffn_pitch = gemm_pitch(VAE_FFN, 16) * 2;
+    let ffn_pitch = gemm_pitch(d.ffn, 16) * 2;
 
-    for i in 0..VAE_BLOCKS {
+    for i in 0..d.blocks {
         let p = format!("blocks.{i}.");
         let src = format!("decoder.transformer_blocks.{i}.");
 
         // to_qkv holds [q | k | v] per head of 64; the rope kernel wants [Q | K | V]
         let mut qkv_rows: Vec<Run> = Vec::new();
         for part in 0..3 {
-            for head in 0..VAE_HEADS {
+            for head in 0..d.heads {
                 qkv_rows.push(((head * 3 + part) * VAE_D, VAE_D));
             }
         }
@@ -49,7 +128,7 @@ pub fn plan(ck: &Checkpoint, out: &mut Table) -> Result<()> {
                 ck,
                 &f16(
                     &format!("{src}attn.to_qkv.weight"),
-                    &[(3 * inner) as i64, VAE_HID as i64],
+                    &[(3 * inner) as i64, d.hidden as i64],
                 )?,
                 &qkv_rows,
                 hid_pitch,
@@ -69,7 +148,7 @@ pub fn plan(ck: &Checkpoint, out: &mut Table) -> Result<()> {
                 ck,
                 &[&f16(
                     &format!("{src}attn.to_out.weight"),
-                    &[VAE_HID as i64, inner as i64],
+                    &[d.hidden as i64, inner as i64],
                 )?],
                 inner_pitch,
             )?,
@@ -78,20 +157,20 @@ pub fn plan(ck: &Checkpoint, out: &mut Table) -> Result<()> {
             format!("{p}out.b"),
             widen_f32(
                 ck,
-                &[&f16(&format!("{src}attn.to_out.bias"), &[VAE_HID as i64])?],
+                &[&f16(&format!("{src}attn.to_out.bias"), &[d.hidden as i64])?],
             )?,
         );
 
         // w1 is gate | linear (comfy/ldm/minimax/vae.py: `gate, x = w1(x).chunk(2)`); the epilogue takes
-        // the linear half first, so the runs start at VAE_FFN.
-        let gu = interleaved_runs(VAE_FFN, 0, VAE_FFN, 16);
+        // the linear half first, so the runs start at d.ffn.
+        let gu = interleaved_runs(d.ffn, 0, d.ffn, 16);
         out.insert(
             format!("{p}gu.q"),
             rows_permuted(
                 ck,
                 &f16(
                     &format!("{src}ff.w1.weight"),
-                    &[(2 * VAE_FFN) as i64, VAE_HID as i64],
+                    &[(2 * d.ffn) as i64, d.hidden as i64],
                 )?,
                 &gu,
                 hid_pitch,
@@ -101,7 +180,7 @@ pub fn plan(ck: &Checkpoint, out: &mut Table) -> Result<()> {
             format!("{p}gu.b"),
             widen_runs(
                 ck,
-                &f16(&format!("{src}ff.w1.bias"), &[(2 * VAE_FFN) as i64])?,
+                &f16(&format!("{src}ff.w1.bias"), &[(2 * d.ffn) as i64])?,
                 &gu,
             )?,
         );
@@ -111,25 +190,31 @@ pub fn plan(ck: &Checkpoint, out: &mut Table) -> Result<()> {
                 ck,
                 &[&f16(
                     &format!("{src}ff.w2.weight"),
-                    &[VAE_HID as i64, VAE_FFN as i64],
+                    &[d.hidden as i64, d.ffn as i64],
                 )?],
                 ffn_pitch,
             )?,
         );
         out.insert(
             format!("{p}down.b"),
-            widen_f32(ck, &[&f16(&format!("{src}ff.w2.bias"), &[VAE_HID as i64])?])?,
+            widen_f32(
+                ck,
+                &[&f16(&format!("{src}ff.w2.bias"), &[d.hidden as i64])?],
+            )?,
         );
         for n in ["norm1", "norm2"] {
             out.insert(
                 format!("{p}{n}"),
-                widen_f32(ck, &[&f16(&format!("{src}{n}.weight"), &[VAE_HID as i64])?])?,
+                widen_f32(
+                    ck,
+                    &[&f16(&format!("{src}{n}.weight"), &[d.hidden as i64])?],
+                )?,
             );
         }
         for n in ["scale1", "scale2"] {
             out.insert(
                 format!("{p}{n}"),
-                widen_f32(ck, &[&f16(&format!("{src}{n}"), &[VAE_HID as i64])?])?,
+                widen_f32(ck, &[&f16(&format!("{src}{n}"), &[d.hidden as i64])?])?,
             );
         }
     }
@@ -141,7 +226,7 @@ pub fn plan(ck: &Checkpoint, out: &mut Table) -> Result<()> {
             ck,
             &f16(
                 "decoder.x_embedder.weight",
-                &[VAE_HID as i64, LATENT_CH as i64],
+                &[d.hidden as i64, LATENT_CH as i64],
             )?,
             1,
             LATENT_CH,
@@ -151,7 +236,7 @@ pub fn plan(ck: &Checkpoint, out: &mut Table) -> Result<()> {
     );
     out.insert(
         "vae.proj_in.b".into(),
-        widen_f32(ck, &[&f16("decoder.x_embedder.bias", &[VAE_HID as i64])?])?,
+        widen_f32(ck, &[&f16("decoder.x_embedder.bias", &[d.hidden as i64])?])?,
     );
     out.insert(
         "vae.register_tokens".into(),
@@ -159,17 +244,17 @@ pub fn plan(ck: &Checkpoint, out: &mut Table) -> Result<()> {
             ck,
             &[&f16(
                 "decoder.register_tokens",
-                &[1, VAE_REG as i64, VAE_HID as i64],
+                &[1, VAE_REG as i64, d.hidden as i64],
             )?],
         )?,
     );
     out.insert(
         "vae.norm_out.w".into(),
-        widen_f32(ck, &[&f16("decoder.norm_out.weight", &[VAE_HID as i64])?])?,
+        widen_f32(ck, &[&f16("decoder.norm_out.weight", &[d.hidden as i64])?])?,
     );
     out.insert(
         "vae.norm_out.b".into(),
-        widen_f32(ck, &[&f16("decoder.norm_out.bias", &[VAE_HID as i64])?])?,
+        widen_f32(ck, &[&f16("decoder.norm_out.bias", &[d.hidden as i64])?])?,
     );
     out.insert(
         "vae.proj_out.w".into(),
@@ -177,14 +262,14 @@ pub fn plan(ck: &Checkpoint, out: &mut Table) -> Result<()> {
             ck,
             &[&f16(
                 "decoder.proj_out.weight",
-                &[VAE_OUT as i64, VAE_HID as i64],
+                &[d.output as i64, d.hidden as i64],
             )?],
             0,
         )?,
     );
     out.insert(
         "vae.proj_out.b".into(),
-        widen_f32(ck, &[&f16("decoder.proj_out.bias", &[VAE_OUT as i64])?])?,
+        widen_f32(ck, &[&f16("decoder.proj_out.bias", &[d.output as i64])?])?,
     );
     out.insert(
         "vae.post_quant_conv.w".into(),
@@ -192,7 +277,11 @@ pub fn plan(ck: &Checkpoint, out: &mut Table) -> Result<()> {
             ck,
             &[&f16(
                 "post_quant_conv.weight",
-                &[LATENT_CH as i64, LATENT_CH as i64, 1, 1, 1],
+                if image {
+                    &[LATENT_CH as i64, LATENT_CH as i64, 1, 1]
+                } else {
+                    &[LATENT_CH as i64, LATENT_CH as i64, 1, 1, 1]
+                },
             )?],
         )?,
     );
@@ -200,14 +289,8 @@ pub fn plan(ck: &Checkpoint, out: &mut Table) -> Result<()> {
         "vae.post_quant_conv.b".into(),
         widen_f32(ck, &[&f16("post_quant_conv.bias", &[LATENT_CH as i64])?])?,
     );
-    out.insert(
-        "vae.latents_mean".into(),
-        widen_f32(ck, &[&f16("latents_mean", &[LATENT_CH as i64])?])?,
-    );
-    out.insert(
-        "vae.latents_std".into(),
-        widen_f32(ck, &[&f16("latents_std", &[LATENT_CH as i64])?])?,
-    );
+    out.insert("vae.latents_mean".into(), latent_stats(ck, "latents_mean")?);
+    out.insert("vae.latents_std".into(), latent_stats(ck, "latents_std")?);
 
     encoder(ck, out)
 }
@@ -334,11 +417,8 @@ fn encoder(ck: &Checkpoint, out: &mut Table) -> Result<()> {
     matmul_w(ck, out, "venc.quant", "quant_conv", ENC_OUT, ENC_OUT)?;
     out.insert(
         "venc.latents_mean".into(),
-        widen_f32(ck, &[&f16("latents_mean", LATENT_CH)?])?,
+        latent_stats(ck, "latents_mean")?,
     );
-    out.insert(
-        "venc.latents_std".into(),
-        widen_f32(ck, &[&f16("latents_std", LATENT_CH)?])?,
-    );
+    out.insert("venc.latents_std".into(), latent_stats(ck, "latents_std")?);
     Ok(())
 }

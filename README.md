@@ -1,6 +1,6 @@
 # h3-hrx
 
-MiniMax H3 video and audio generation in Rust for AMD Strix Halo.
+MiniMax H3 image, video and audio generation in Rust for AMD Strix Halo.
 GPU kernels are written in [Loom](https://github.com/ROCm/hrx-system) and run
 through [HRX](https://github.com/zacharydenton/hrx-rs).
 
@@ -17,6 +17,7 @@ Anime, then cinematic. Each clip is trimmed to five seconds.
 
 ## Features
 
+- [H3 Image](docs/images.md) text-to-image and reference-guided editing, including 20 MP output.
 - Text-to-video, first/last keyframes, and image, audio and video references.
 - INT8 ConvRot checkpoints and INT8 attention.
 - [RefMods](docs/refmods.md) for reusable subjects and voices.
