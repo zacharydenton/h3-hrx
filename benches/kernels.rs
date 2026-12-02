@@ -939,8 +939,8 @@ fn gemm(c: &mut Criterion) {
             for m in [1025, 4097] {
                 shapes.extend([("swiglu", m, HID, 2 * FFN), ("resid", m, FFN, HID)]);
             }
-            // Full-clip activation traffic for all four DiT projections.
-            for m in [15666, 37977] {
+            // Image (20 MP plus 13 prompt rows) and full-clip projection traffic.
+            for m in [15666, 19213, 37977] {
                 shapes.extend([
                     ("plain", m, HID, QKV),
                     ("qkv", m, HID, QKV),

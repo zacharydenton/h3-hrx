@@ -890,6 +890,8 @@ impl Gemm {
         } else {
             gemm_m_group_for(tokens, k_size, n_size, elem_bits(elem))
         };
+        // Measured with image (8K..20K rows) and video sequences. Keep the
+        // general tile for shorter prompts/canvases; both paths retain FP32 SwiGLU.
         let long_dit_swiglu = elem == "i8"
             && mode == "swiglu_f32"
             && !bias
@@ -897,7 +899,7 @@ impl Gemm {
             && tile == Tile::Plain
             && k_size == HID
             && n_size == 2 * FFN
-            && tokens >= 32768;
+            && tokens >= 8192;
         let stem = if long_dit_swiglu {
             "gemm_i8_swiglu_f32_192x256".into()
         } else {

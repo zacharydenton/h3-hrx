@@ -222,8 +222,9 @@ H3_PROFILE=device H3_COMPILE_REPORT_DIR=target/h3-reports cargo bench --bench ke
 GEMM cases include DiT QKV, FFN and down-projection dimensions at 256 and 2,048
 rows. FP32 SwiGLU also covers 4,096 and 8,192 rows with cached and rotating
 weights, using a 1 GiB GPU allocation budget. All four DiT projections also cover
-15,666 and 37,977 rows with a 4 GiB budget. Long INT8 FP32 SwiGLU uses the
-192×256 tile from 32,768 rows; smaller sequences use the smaller tile.
+15,666, 19,213 (20 MP image plus 13 prompt rows), and 37,977 rows with a 4 GiB
+budget. DiT INT8 FP32 SwiGLU uses the 192×256 tile from 8,192 rows; shorter
+sequences keep the smaller tile. Other matrix shapes retain their existing dispatch.
 Compact QKV, INT8 residual projections, and long-sequence SwiGLU specialize
 address arithmetic for at most 65,536 rows. Dispatch checks the actual row count
 and retains a general kernel for larger calls, including when an operator is

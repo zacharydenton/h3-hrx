@@ -5298,13 +5298,15 @@ fn upscale_fused_residual_preserves_convolution_rounding_and_guards() {
 fn dit_swiglu_matches_integer_dots_above_f16_range() {
     use h3_hrx::model::{gemm_pitch, FFN, HID};
     let mut h = Harness::new();
-    let (rows, k, n) = (257usize, HID, 2 * FFN);
+    // Cross the image dispatch threshold and leave a partial row tile.
+    let (rows, k, n) = (8193usize, HID, 2 * FFN);
     let stride = gemm_pitch(k, 8);
     let a: Vec<i8> = (0..rows * stride)
         .map(|i| (i * 37 % 15) as i8 - 7)
         .collect();
     let w: Vec<i8> = (0..n * stride).map(|i| (i * 13 % 17) as i8 - 8).collect();
     let output_bytes = rows * FFN * 4;
+    let mut baseline = None;
     for (module, stem) in [
         ("gemm_packed_256", "gemm_i8_swiglu_f32_256"),
         ("gemm_swiglu_dit", "gemm_i8_swiglu_f32_192x256"),
@@ -5332,11 +5334,20 @@ fn dit_swiglu_matches_integer_dots_above_f16_range() {
             ],
         );
         assert_eq!(&out[4][output_bytes..], &[0xa5; 64]);
+        if let Some(expected) = &baseline {
+            assert!(
+                expected == &out[4],
+                "tile selection must preserve every output byte"
+            );
+        } else {
+            baseline = Some(out[4].clone());
+        }
         let actual = floats(&out[4][..output_bytes]);
         assert!(actual.iter().all(|v| v.is_finite()));
         assert!(actual.iter().any(|v| v.abs() > 65504.0));
         for row in [
-            0, 1, 47, 48, 49, 95, 96, 127, 128, 143, 144, 191, 192, 193, 255, 256,
+            0, 1, 47, 48, 49, 95, 96, 127, 128, 143, 144, 191, 192, 193, 255, 256, 4095, 4096,
+            8191, 8192,
         ] {
             for col in [0, 1, 15, 16, 31, 32, 63, 64, FFN - 1] {
                 let gate_col = col / 16 * 32 + col % 16;

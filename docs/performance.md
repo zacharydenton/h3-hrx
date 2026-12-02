@@ -150,3 +150,53 @@ H3_BENCH_RESIDENCY=stage-scoped H3_BENCH_BUDGET_GIB=32 \
 [Storage comparisons](benchmark-reference.md#storage-and-profiler-comparisons) ·
 [Memory measurements](benchmark-reference.md#memory) ·
 [Runtime configuration](runtime-options.md)
+
+## H3 Image feed-forward dispatch
+
+Large image sequences use the existing 192×256 INT8 DiT SwiGLU tile starting at
+8,192 packed rows. Shorter sequences retain the general tile. Both paths use
+INT32 dot products and FP32 scaling, SiLU and products; precision, sampling and
+attention settings are unchanged.
+
+Measured against `d88ffd7` on a Ryzen AI MAX+ 395 (gfx1151), with HRX `12d617a`
+and runtime bundle `84d35a733b4e`, using PM4/compute copies and no profiling.
+Criterion used ten samples, 0.1 s warmup and a 0.5 s target window; slow cases
+extended the measurement window. Inputs, allocation and readback were outside
+kernel timing.
+
+| Packed rows | Weight access | Before | After |
+| --- | --- | --- | --- |
+| 8,192 | Cached | 54.69 ms | 52.41 ms |
+| 8,192 | Rotating | 54.36 ms | 52.31 ms |
+| 19,213 | Cached | 128.61 ms | 123.26 ms |
+| 19,213 | Rotating | 128.89 ms | 123.46 ms |
+
+The 19,213-row workload represents a 5120×3840 image plus a 13-token prompt.
+These are projection timings, not complete-render speedups. Reproduce the kernel
+cases with:
+
+```sh
+cargo bench --bench kernels -- \
+  'gemm/i8/swiglu/(cached|rotating)/(8192|19213)x5376x28672' \
+  --warm-up-time 0.1 --measurement-time 0.5 --sample-size 10
+```
+
+Use the [local HRX override](shared-hrx.md) when required. The numerical kernel
+test compares every output byte between the two tiles at 8,193 rows and checks
+independent integer-dot references, including outputs exceeding FP16 range.
+
+A completed six-step 5120×3840 render, seed 0, with the prompt
+`A red ceramic cup on a wooden table, daylight, photograph.` and a 65,536 MiB
+budget took 193.0 s of sampling before and 188.1 s after (about 2.5% less).
+This was one candidate/baseline pair in fresh CLI processes. Total process times
+were 354.12 s before and 304.36 s after; loading and compiler-cache state were not
+normalized, so the larger wall-time difference is not an optimization claim.
+Both RGB outputs have SHA-256
+`4793885d3d8e80d3c751baf4fef7224f4001525ed5e4f6cc590e573baa72d4ee`.
+
+```sh
+/usr/bin/time -f 'elapsed=%e maxrss_kib=%M' h3 image \
+  -p 'A red ceramic cup on a wooden table, daylight, photograph.' \
+  --width 5120 --height 3840 --seed 0 --steps 6 \
+  --memory-budget-mib 65536 --out image.png
+```
