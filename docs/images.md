@@ -38,6 +38,38 @@ also apply; a valid canvas is not a guarantee that every budget can hold it.
 controls such as `--weight-io` and `--compute-engine` are available after `image`.
 Video LoRAs, Turbo, sparse attention and step caching are not supported for images.
 
+## Saved RefMods
+
+Reuse v4/v5 RefMods as visual conditioning, including stacked visual members:
+
+```sh
+h3 refmod create portrait.png profile.png --out character.safetensors
+h3 image --refmod character.safetensors \
+  -p 'A photograph of the referenced person wearing a blue jacket.' \
+  --out character.png
+
+h3 image background.png --refmod character.safetensors \
+  --refmod-visual-strength 1=0.8 --refmod-copies 1=2 \
+  --refmod-max-total-tokens 8192 \
+  -p 'Place the referenced person in the scene from <Picture 1>.' \
+  --out composite.png
+```
+
+Repeat `--refmod FILE` for multiple subjects. Slot indices are one-based in file
+order. Strengths and copies use the same semantics as [video RefMods](refmods.md).
+Only visual members are used; audio members in mixed bundles are ignored, and
+an audio-only file fails unless its visual strength is explicitly zero.
+
+RefMods follow raw pictures in file/member/copy order and retain their saved
+latent grids and values after strength adjustment. They are used directly as
+latent anchors, without VAE decoding or re-encoding and without vision/text
+presentation. Describe their subjects in the prompt; `<Picture N>` continues to
+number only raw picture arguments. RefMods do not supply default canvas dimensions
+or alter raw-picture preprocessing. There is a limit of 100 raw pictures plus
+active RefMod members/copies, and all their latent rows count toward the shared
+65,536-row request ceiling. `--refmod-max-total-tokens` limits only RefMod rows,
+after audio filtering and copies.
+
 ## Rust API
 
 ```rust,no_run
@@ -67,3 +99,27 @@ Seeds are reproducible within this implementation. Generation and reference
 augmentation use the existing Rust noise generator, so an identical seed does
 not imply pixel equality with ComfyUI. Image VAE posterior sampling follows
 Torch's fixed seed 42, independently of the generation seed.
+
+For saved references, call `Session::generate_image_with_refmods`:
+
+```rust,no_run
+use h3_hrx::{Config, ImageGenerationParams, Session};
+use h3_hrx::refmod::{ApplyOptions, RefMod};
+
+# fn main() -> h3_hrx::Result<()> {
+let saved = RefMod::load("character.safetensors")?;
+let prepared = saved.prepare(ApplyOptions {
+    audio_strength: 0.0,
+    ..Default::default()
+})?;
+// Safety: keep checkpoint files immutable while the session lives.
+let mut session = unsafe { Session::new(Config::default()) }?;
+let image = session.generate_image_with_refmods(
+    "A photograph of the referenced person wearing a blue jacket.",
+    &ImageGenerationParams::default(), &[], &[prepared], None,
+)?;
+# Ok(()) }
+```
+
+The library rejects active audio members; prepare mixed bundles with
+`audio_strength: 0.0` as above. The existing `generate_image` method is unchanged.

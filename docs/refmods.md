@@ -14,6 +14,10 @@ h3 --refmod character-with-voice.safetensors \
   --out clip.mp4 < prompt.txt
 ```
 
+For still images, use `h3 image --refmod FILE`. Image generation accepts the
+visual members of these same files, with strength, copy and token-budget controls.
+See [H3 Image RefMods](images.md#saved-refmods) for examples and presentation rules.
+
 Repeat `--refmod FILE` for multiple concepts. Override indices are one-based
 positions in that list. Visual/audio strengths default to 1; copies default to 1.
 Strength must be between 0 and 1. Zero removes that modality; intermediate values

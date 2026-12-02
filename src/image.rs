@@ -73,6 +73,32 @@ impl ImageGenerationParams {
     }
 }
 
+/// Validate prepared members before any image model is loaded. Borrowing keeps
+/// copies cheap and preserves the exact strength-adjusted latent values.
+pub(crate) fn refmod_references(
+    mods: &[crate::refmod::PreparedRefMod],
+    raw_count: usize,
+) -> Result<Vec<crate::Reference<'_>>> {
+    let mut refs = Vec::new();
+    let mut tokens = 0usize;
+    for member in mods.iter().flat_map(|m| m.members()) {
+        if member.is_audio() {
+            return invalid("H3 Image RefMods must be visual; prepare with audio_strength = 0");
+        }
+        if raw_count + refs.len() >= 100 {
+            return invalid(
+                "at most 100 image references including RefMod members and copies are supported",
+            );
+        }
+        tokens = tokens
+            .checked_add(member.token_count())
+            .filter(|&n| n <= 65536)
+            .ok_or_else(|| Error::Invalid("image RefMods exceed 65536 attention rows".into()))?;
+        refs.push(member.reference());
+    }
+    Ok(refs)
+}
+
 pub(crate) fn reference_size(w: usize, h: usize, high: usize) -> Result<(usize, usize)> {
     if w == 0 || h == 0 {
         return invalid("empty reference image");
@@ -189,6 +215,67 @@ pub(crate) fn lcm_step(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn refmods_preserve_visual_stacks_and_copies_and_reject_audio() {
+        use crate::refmod::{ApplyOptions, RefMod};
+        let source = RefMod::load(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/refmod/combined.safetensors"),
+        )
+        .unwrap();
+        let all = source.prepare(ApplyOptions::default()).unwrap();
+        assert!(refmod_references(&[all], 0)
+            .unwrap_err()
+            .to_string()
+            .contains("audio_strength"));
+        let mods = [source
+            .prepare(ApplyOptions {
+                audio_strength: 0.0,
+                copies: 2,
+                ..Default::default()
+            })
+            .unwrap()];
+        let refs = refmod_references(&mods, 1).unwrap();
+        assert_eq!(refs.len(), 2);
+        let member = mods[0].members().next().unwrap();
+        for r in &refs {
+            assert!(matches!(r, crate::Reference::Video { audio: None, .. }));
+            assert_eq!(r.grid().frames, member.shape()[2]);
+            assert_eq!(
+                r.video_latents().unwrap().as_ptr(),
+                member.values().as_ptr()
+            );
+        }
+        assert!(refmod_references(&mods, 98).is_ok());
+        assert!(refmod_references(&mods, 99).is_err());
+    }
+
+    #[test]
+    fn refmods_enforce_image_row_budget_before_loading_models() {
+        use crate::refmod::{ApplyOptions, RefMod, RefModMember};
+        let member = RefModMember::visual(
+            "large",
+            vec![0.0; 24 * 256 * 256],
+            crate::LatentGrid {
+                frames: 1,
+                height: 256,
+                width: 256,
+            },
+        )
+        .unwrap();
+        let source = RefMod::new("large", vec![member]).unwrap();
+        let mods = [source
+            .prepare(ApplyOptions {
+                copies: 5,
+                ..Default::default()
+            })
+            .unwrap()];
+        assert!(refmod_references(&mods, 0)
+            .unwrap_err()
+            .to_string()
+            .contains("65536"));
+    }
+
     fn fixture() -> serde_json::Value {
         serde_json::from_str(include_str!("../tests/fixtures/image/host.json")).unwrap()
     }

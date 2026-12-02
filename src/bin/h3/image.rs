@@ -8,6 +8,18 @@ pub(super) struct Args {
     runtime: super::runtime::RuntimeArgs,
     /// Ordered reference pictures, addressed as <Picture 1>, <Picture 2>, ...
     references: Vec<PathBuf>,
+    /// Saved visual references; audio members in mixed bundles are ignored
+    #[arg(long = "refmod", value_name = "FILE")]
+    refmods: Vec<PathBuf>,
+    /// Visual strength for a one-based RefMod slot: INDEX=VALUE (0..1)
+    #[arg(long)]
+    refmod_visual_strength: Vec<String>,
+    /// Conditioning copies for a one-based RefMod slot: INDEX=COUNT
+    #[arg(long)]
+    refmod_copies: Vec<String>,
+    /// Limit effective RefMod tokens after visual filtering and copies
+    #[arg(long)]
+    refmod_max_total_tokens: Option<usize>,
     /// Prompt (otherwise read stdin)
     #[arg(short = 'p', long)]
     prompt: Option<String>,
@@ -34,7 +46,44 @@ pub(super) struct Args {
     memory_budget_mib: Option<usize>,
 }
 
+impl Args {
+    fn prepare_refmods(&self) -> Result<Vec<h3_hrx::refmod::PreparedRefMod>> {
+        use h3_hrx::refmod::ApplyOptions;
+        let mut options = vec![
+            ApplyOptions {
+                audio_strength: 0.0,
+                ..Default::default()
+            };
+            self.refmods.len()
+        ];
+        for (i, strength) in super::refmods::indexed::<f32>(
+            &self.refmod_visual_strength,
+            options.len(),
+            "refmod-visual-strength",
+        )? {
+            options[i].visual_strength = strength;
+        }
+        for (i, copies) in
+            super::refmods::indexed::<usize>(&self.refmod_copies, options.len(), "refmod-copies")?
+        {
+            options[i].copies = copies;
+        }
+        let enabled: Vec<_> = options.iter().map(|o| o.visual_strength > 0.0).collect();
+        let prepared =
+            super::refmods::prepare_files(&self.refmods, options, self.refmod_max_total_tokens)?;
+        for ((path, item), enabled) in self.refmods.iter().zip(&prepared).zip(enabled) {
+            anyhow::ensure!(
+                !enabled || item.token_count() > 0,
+                "{}: no visual members for H3 Image",
+                path.display()
+            );
+        }
+        Ok(prepared)
+    }
+}
+
 pub(super) fn run(args: Args) -> Result<()> {
+    let refmods = args.prepare_refmods()?;
     let mut prompt = args.prompt.unwrap_or_default();
     if prompt.is_empty() {
         std::io::stdin().read_to_string(&mut prompt)?;
@@ -109,10 +158,11 @@ pub(super) fn run(args: Args) -> Result<()> {
         seed: args.seed,
         steps: args.steps,
     };
-    let image = session.generate_image(
+    let image = session.generate_image_with_refmods(
         &prompt,
         &params,
         &refs,
+        &refmods,
         Some(&mut |step, total, seconds| {
             eprintln!("image step {step}/{total} ({seconds:.1}s)");
             h3_hrx::dit::Control::Continue
@@ -158,5 +208,78 @@ mod tests {
         for flag in ["--frames", "--video-vae", "--upscale", "--generate-prompt"] {
             assert!(Cli::try_parse_from(["h3", "image", flag, "12"]).is_err());
         }
+    }
+    #[test]
+    fn image_refmods_filter_audio_and_apply_slot_controls_before_budgeting() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/refmod/combined.safetensors");
+        let parse = |extra: &[&str]| {
+            let mut argv = vec![
+                "h3",
+                "image",
+                "raw.png",
+                "--refmod",
+                path.to_str().unwrap(),
+                "--refmod",
+                path.to_str().unwrap(),
+            ];
+            argv.extend_from_slice(extra);
+            let Some(Command::Image(args)) = Cli::try_parse_from(argv).unwrap().command else {
+                panic!("image command")
+            };
+            args
+        };
+        let args = parse(&[
+            "--refmod-visual-strength",
+            "1=0.5",
+            "--refmod-visual-strength",
+            "2=0",
+            "--refmod-copies",
+            "1=2",
+            "--refmod-max-total-tokens",
+            "36",
+        ]);
+        let mods = args.prepare_refmods().unwrap();
+        assert_eq!(args.references.len(), 1);
+        assert!(mods.iter().flat_map(|m| m.members()).all(|m| !m.is_audio()));
+        assert_eq!(mods[0].members().count(), 2);
+        assert_eq!(mods[0].token_count(), 36);
+        assert_eq!(mods[1].token_count(), 0);
+        let raw = h3_hrx::refmod::RefMod::load(&path).unwrap();
+        assert_ne!(
+            mods[0].members().next().unwrap().values(),
+            raw.members()[0].values()
+        );
+        for extra in [
+            vec!["--refmod-max-total-tokens", "35"],
+            vec!["--refmod-copies", "1=0"],
+            vec!["--refmod-visual-strength", "1=NaN"],
+            vec!["--refmod-copies", "3=2"],
+        ] {
+            assert!(parse(&extra).prepare_refmods().is_err(), "{extra:?}");
+        }
+    }
+
+    #[test]
+    fn image_refmods_reject_audio_only_files() {
+        use h3_hrx::refmod::{RefMod, RefModMember};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("voice.safetensors");
+        RefMod::new(
+            "voice",
+            vec![RefModMember::audio("voice", vec![0.0; 64], 1).unwrap()],
+        )
+        .unwrap()
+        .save(&path, false)
+        .unwrap();
+        let Some(Command::Image(args)) =
+            Cli::try_parse_from(["h3", "image", "--refmod", path.to_str().unwrap()])
+                .unwrap()
+                .command
+        else {
+            panic!("image command")
+        };
+        let error = args.prepare_refmods().err().unwrap().to_string();
+        assert!(error.contains("no visual members"), "{error}");
     }
 }

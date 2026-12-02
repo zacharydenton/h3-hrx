@@ -11,7 +11,23 @@ impl Session {
         references: &[ImageReference<'_>],
         progress: Option<&mut dyn FnMut(usize, usize, f64) -> Control>,
     ) -> Result<GeneratedImage> {
+        self.generate_image_with_refmods(prompt, params, references, &[], progress)
+    }
+
+    /// Generate an image with raw pictures followed by prepared visual RefMods.
+    /// RefMods retain their latent grids, strengths and copies without re-encoding.
+    /// Prepare mixed bundles with `ApplyOptions::audio_strength = 0.0`;
+    /// H3 Image has no audio conditioning. RefMods use latent-only presentation.
+    pub fn generate_image_with_refmods(
+        &mut self,
+        prompt: &str,
+        params: &ImageGenerationParams,
+        references: &[ImageReference<'_>],
+        refmods: &[crate::refmod::PreparedRefMod],
+        progress: Option<&mut dyn FnMut(usize, usize, f64) -> Control>,
+    ) -> Result<GeneratedImage> {
         let (width, height) = params.dimensions(references)?;
+        let encoded = crate::image::refmod_references(refmods, references.len())?;
         if prompt.trim().is_empty() {
             return invalid("image prompt must not be empty");
         }
@@ -25,7 +41,9 @@ impl Session {
                     "H3 Image requires dense attention, no video LoRAs, Turbo or step cache",
                 );
             }
-            let result = state.generate_image(prompt, params, references, width, height, progress);
+            let result = state.generate_image(
+                prompt, params, references, &encoded, width, height, progress,
+            );
             // Complete native uses before returning budgeted units, including cancellation.
             state.release_completed(true, true, true)?;
             result
@@ -82,6 +100,7 @@ impl State {
         prompt: &str,
         p: &ImageGenerationParams,
         references: &[ImageReference<'_>],
+        encoded: &[Reference<'_>],
         width: usize,
         height: usize,
         progress: Option<&mut dyn FnMut(usize, usize, f64) -> Control>,
@@ -105,6 +124,13 @@ impl State {
         }
         tokenizer.encode_into(prompt, &mut ids)?;
         let total = ids.len()
+            + encoded
+                .iter()
+                .map(|r| {
+                    let g = r.grid();
+                    g.frames * (g.height / 2) * (g.width / 2)
+                })
+                .sum::<usize>()
             + width * height / 1024
             + prepared
                 .iter()
@@ -133,7 +159,7 @@ impl State {
             latents.push(z);
         }
         self.release_completed(false, false, true)?;
-        let refs: Vec<_> = prepared
+        let mut refs: Vec<_> = prepared
             .iter()
             .enumerate()
             .map(|(i, &(w, h, vw, vh))| Reference::Image {
@@ -150,6 +176,7 @@ impl State {
                 }),
             })
             .collect();
+        refs.extend_from_slice(encoded);
         self.image_dit()?;
         self.te()?;
         let dp = DenoiseParams {

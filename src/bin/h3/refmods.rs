@@ -267,10 +267,18 @@ pub fn prepare(cli: &Cli) -> Result<Vec<PreparedRefMod>> {
     for (i, c) in indexed::<usize>(&cli.refmod_copies, options.len(), "refmod-copies")? {
         options[i].copies = c;
     }
+    prepare_files(&cli.refmods, options, cli.refmod_max_total_tokens)
+}
+
+pub(super) fn prepare_files(
+    paths: &[PathBuf],
+    options: Vec<ApplyOptions>,
+    max_total_tokens: Option<usize>,
+) -> Result<Vec<PreparedRefMod>> {
     let mut prepared = Vec::new();
     let mut total = 0usize;
-    for (path, mut option) in cli.refmods.iter().zip(options) {
-        option.max_tokens = cli.refmod_max_total_tokens.map(|n| n.saturating_sub(total));
+    for (path, mut option) in paths.iter().zip(options) {
+        option.max_tokens = max_total_tokens.map(|n| n.saturating_sub(total));
         let mods = RefMod::load(path)?;
         for m in mods.members() {
             if m.metadata().get("refmod_config").is_some() {

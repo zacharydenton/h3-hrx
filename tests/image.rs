@@ -297,3 +297,96 @@ fn qualify_image_20mp() {
         peak as f64 / 1048576.0
     );
 }
+
+#[cfg(feature = "gpu-tests")]
+#[test]
+#[ignore = "manual H3 Image RefMod qualification; requires cached image weights"]
+fn qualify_image_refmods() {
+    use h3_hrx::refmod::{ApplyOptions, RefMod};
+    use h3_hrx::*;
+    let source = RefMod::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/refmod/combined.safetensors"),
+    )
+    .unwrap();
+    let mods = [source
+        .prepare(ApplyOptions {
+            audio_strength: 0.0,
+            visual_strength: 0.5,
+            copies: 2,
+            ..Default::default()
+        })
+        .unwrap()];
+    let manager = hrx::residency::ResidencyManager::new(65536usize << 20).unwrap();
+    let context = hrx::inference::ModelContext::new(hrx::execution::RuntimeOptions {
+        memory_budget: Some(manager.budget()),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut session = unsafe {
+        Session::new_in(
+            Config::default(),
+            SessionOptions {
+                residency: ResidencyPolicy::Budgeted,
+                ..Default::default()
+            },
+            &context,
+        )
+    }
+    .unwrap();
+    // Canvas alone fits, but its prompt and RefMods must fail preflight.
+    let error = session
+        .generate_image_with_refmods(
+            "A cup",
+            &ImageGenerationParams {
+                width: Some(8192),
+                height: Some(8192),
+                ..Default::default()
+            },
+            &[],
+            &mods,
+            None,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("65536"));
+    let params = ImageGenerationParams {
+        width: Some(256),
+        height: Some(256),
+        steps: 1,
+        ..Default::default()
+    };
+    let baseline = session.generate_image("A cup", &params, &[], None).unwrap();
+    let conditioned = session
+        .generate_image_with_refmods("A cup", &params, &[], &mods, None)
+        .unwrap();
+    assert_eq!(conditioned.pixels.len(), 256 * 256 * 3);
+    assert_ne!(baseline.pixels, conditioned.pixels);
+    let disabled = [source
+        .prepare(ApplyOptions {
+            visual_strength: 0.0,
+            audio_strength: 0.0,
+            ..Default::default()
+        })
+        .unwrap()];
+    let empty = session
+        .generate_image_with_refmods("A cup", &params, &[], &disabled, None)
+        .unwrap();
+    assert_eq!(baseline.pixels, empty.pixels);
+    let pixels = vec![0.5; 32 * 32 * 3];
+    let mixed = session
+        .generate_image_with_refmods(
+            "A cup from <Picture 1>",
+            &params,
+            &[ImageReference {
+                pixels: &pixels,
+                width: 32,
+                height: 32,
+            }],
+            &mods,
+            None,
+        )
+        .unwrap();
+    assert_eq!(mixed.pixels.len(), 256 * 256 * 3);
+    drop(session);
+    assert_eq!(manager.statistics().reserved_bytes, 0);
+}
